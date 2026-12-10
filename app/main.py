@@ -2,15 +2,19 @@ import os
 import json
 import hmac
 import hashlib
+import logging
 
 from fastapi import FastAPI, Request, HTTPException, BackgroundTasks
 from dotenv import load_dotenv
 
+from app import pipeline
 from app.github_client import get_failed_jobs
-from app.investigator import investigate_failure
 from app.slack_client import send_slack_message
 
 load_dotenv()
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("patchpilot")
 
 app = FastAPI(title="PatchPilot")
 
@@ -54,30 +58,30 @@ async def github_webhook(
         and data.get("workflow_run", {}).get("conclusion") == "failure"
     ):
         run = data["workflow_run"]
-
         repository = data["repository"]["full_name"]
-        run_id = run["id"]
-        run_url = run["html_url"]
 
-        background_tasks.add_task(
-            process_failure,
-            repository,
-            run_id,
-            run_url
-        )
+        background_tasks.add_task(process_failure, repository, run)
 
         return {"message": "Failure received. Investigation started."}
 
     return {"message": "Event ignored"}
 
 
-def process_failure(repository, run_id, run_url):
+def process_failure(repository, run):
+    """Background task. Always tries to send a Slack report, even if the fix pipeline crashes."""
+    try:
+        jobs = get_failed_jobs(repository, run["id"])
+        report = pipeline.process(repository, run, jobs)
+    except Exception as exc:
+        log.exception("PatchPilot failed on %s run %s", repository, run.get("id"))
+        report = {
+            "repository": repository,
+            "run_url": run.get("html_url", ""),
+            "status": "ERROR",
+            "findings": [],
+            "pr_url": None,
+            "pr_skipped": f"PatchPilot hit an error: {type(exc).__name__}: {exc}",
+        }
 
-    jobs = get_failed_jobs(repository, run_id)
-
-    report = investigate_failure(jobs)
-
-    report["repository"] = repository
-    report["run_url"] = run_url
-
-    send_slack_message(report)
+    if report is not None:
+        send_slack_message(report)
